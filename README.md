@@ -38,3 +38,12 @@ Requires the .NET 9 SDK on Windows 10 or later.
 dotnet publish -c Release -o publish
 ```
 
+Then run `publish\AutoPause.exe`.
+
+## How it watches sound
+
+Every 100 ms it reads the current sound level of each app's audio session. The lists of audio devices,
+audio sessions and media players are cached and only re-read now and then (sessions every 2 s, devices
+every 30 s, media players when Windows reports a change). Re-reading them on every tick creates objects
+inside the Windows Audio service faster than Windows frees them, which eventually crashes the audio
+service and can exhaust kernel memory.

@@ -10,11 +10,22 @@ namespace AutoPause;
 /// </summary>
 sealed class AudioWatch : IDisposable
 {
+    // Asking Windows for the device and session lists creates objects inside the Windows Audio service.
+    // Doing that 10 times a second (once per tick) made the service and the kernel run out of memory,
+    // so the lists are cached and only re-read now and then; each tick just reads the cached sessions' levels.
+    static readonly TimeSpan DeviceRefresh = TimeSpan.FromSeconds(30);
+    static readonly TimeSpan SessionRefresh = TimeSpan.FromSeconds(2);
+
     readonly MMDeviceEnumerator enumerator = new();
     readonly Dictionary<uint, string> names = new();
     readonly int selfPid = Environment.ProcessId;
     List<MMDevice> devices = [];
     DateTime devicesAt = DateTime.MinValue;
+
+    sealed record Tracked(AudioSessionControl Session, string Name, bool IsMusic);
+    List<Tracked> tracked = [];
+    DateTime sessionsAt = DateTime.MinValue;
+    Settings? sessionsFor;
 
     List<AudioSessionControl> musicSessions = [];
     readonly Dictionary<string, float> originals = new(); // music session id -> its mixer volume before we faded it
@@ -30,11 +41,34 @@ sealed class AudioWatch : IDisposable
     /// </summary>
     public string? OtherPlaying(Settings s)
     {
+        var now = DateTime.UtcNow;
         // Headphones can be plugged in or switched, so look at every output device now and then.
-        if ((DateTime.UtcNow - devicesAt).TotalSeconds > 5) RefreshDevices();
+        if (now - devicesAt > DeviceRefresh) RefreshDevices();
+        if (now - sessionsAt > SessionRefresh || !ReferenceEquals(s, sessionsFor)) RefreshSessions(s);
 
         string? other = null;
-        var music = new List<AudioSessionControl>();
+        foreach (var t in tracked)
+        {
+            if (t.IsMusic || s.IsIgnored(t.Name)) continue;
+            try
+            {
+                if (t.Session.State != NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateActive) continue;
+                if (t.Session.AudioMeterInformation.MasterPeakValue < s.Threshold) continue;
+                other = t.Name;
+                break;
+            }
+            catch
+            {
+                sessionsAt = DateTime.MinValue; // session closed; re-read the list next tick
+            }
+        }
+        return other;
+    }
+
+    /// <summary>Re-reads every device's session list and keeps the ones that belong to an app.</summary>
+    void RefreshSessions(Settings s)
+    {
+        var fresh = new List<Tracked>();
         foreach (var device in devices)
         {
             try
@@ -45,29 +79,15 @@ sealed class AudioWatch : IDisposable
                 for (int i = 0; i < sessions.Count; i++)
                 {
                     var session = sessions[i];
-                    bool keep = false;
                     try
                     {
-                        if (session.IsSystemSoundsSession) continue;
+                        if (session.IsSystemSoundsSession) { session.Dispose(); continue; }
                         uint pid = session.GetProcessID;
-                        if (pid == 0 || pid == selfPid) continue;
-                        var name = NameOf(pid);
-                        if (name.Length == 0) continue;
-                        if (s.IsMusic(name))
-                        {
-                            music.Add(session);
-                            keep = true;
-                            continue;
-                        }
-                        if (other != null || s.IsIgnored(name)) continue;
-                        if (session.State != NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateActive) continue;
-                        if (session.AudioMeterInformation.MasterPeakValue < s.Threshold) continue;
-                        other = name;
+                        var name = pid == 0 || pid == selfPid ? "" : NameOf(pid);
+                        if (name.Length == 0) { session.Dispose(); continue; }
+                        fresh.Add(new Tracked(session, name, s.IsMusic(name)));
                     }
-                    finally
-                    {
-                        if (!keep) session.Dispose();
-                    }
+                    catch { session.Dispose(); }
                 }
             }
             catch
@@ -76,16 +96,18 @@ sealed class AudioWatch : IDisposable
             }
         }
 
-        foreach (var old in musicSessions) old.Dispose();
-        musicSessions = music;
+        foreach (var old in tracked) old.Session.Dispose();
+        tracked = fresh;
+        sessionsAt = DateTime.UtcNow;
+        sessionsFor = s;
+        musicSessions = fresh.Where(t => t.IsMusic).Select(t => t.Session).ToList();
 
-        if (pendingRestore is { } v && music.Count > 0 && originals.Count == 0)
+        if (pendingRestore is { } v && musicSessions.Count > 0 && originals.Count == 0)
         {
-            foreach (var m in music) TrySet(m, v);
+            foreach (var m in musicSessions) TrySet(m, v);
             pendingRestore = null;
             DeleteRestoreFile();
         }
-        return other;
     }
 
     /// <summary>Sets the music app's mixer volume to this fraction of its normal volume (1 = put it back).</summary>
@@ -165,14 +187,18 @@ sealed class AudioWatch : IDisposable
 
     void RefreshDevices()
     {
+        foreach (var t in tracked) t.Session.Dispose();
+        tracked = [];
+        musicSessions = [];
         foreach (var d in devices) d.Dispose();
         devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active).ToList();
         devicesAt = DateTime.UtcNow;
+        sessionsAt = DateTime.MinValue;
     }
 
     public void Dispose()
     {
-        foreach (var m in musicSessions) m.Dispose();
+        foreach (var t in tracked) t.Session.Dispose();
         foreach (var d in devices) d.Dispose();
         enumerator.Dispose();
     }
